@@ -1,0 +1,1246 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<title>Color Buddies</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; overscroll-behavior: none; background: #e6f4ff; -webkit-tap-highlight-color: transparent; }
+  body { font: 11px/1.3 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; color: #3b3150; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; }
+  canvas { display: block; width: 100vw; height: 100vh; height: 100dvh; touch-action: none; }
+  #net { position: fixed; left: max(12px, env(safe-area-inset-left)); bottom: max(6px, env(safe-area-inset-bottom)); opacity: .45; pointer-events: none; white-space: nowrap; }
+  #mute { position: fixed; top: max(10px, env(safe-area-inset-top)); right: max(12px, env(safe-area-inset-right)); width: 48px; height: 48px; padding: 0; border: 0; border-radius: 50%;
+          background: #ffffffd0; box-shadow: 0 2px 6px #3b315026; font-size: 22px; line-height: 48px; cursor: pointer; touch-action: manipulation; }
+  body.side #mute { right: auto; left: max(12px, env(safe-area-inset-left)); }
+  #mute[hidden] { display: none; }
+  #safe { position: fixed; visibility: hidden; pointer-events: none; padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left); }
+</style>
+<script src="https://cdn.multiplayeragent.com/sdk/mp.global.js"></script>
+</head>
+<body>
+<canvas id="game"></canvas>
+<div class="hud" id="net">Connecting…</div>
+<button id="mute" aria-label="Sound on or off">🔊</button>
+<div id="safe"></div>
+<script>
+/* ═══ COLOR BUDDIES · a Multiplayer Agent starter ═══════════════════════════════════════
+ * A shared colouring book for little kids (2 to 5). Tap a crayon, tap a part of the picture:
+ * colour floods out from your finger. Fill every part and the picture comes alive, then slides
+ * into the gallery and a new one comes in. No reading, no losing. 1–6 players, animal buddies help.
+ *
+ * WHERE THINGS ARE (search for the "── " headers):
+ *   CONFIG ............ every number worth tuning: buddies, timings, hit sizes, sound
+ *   CRAYONS & ANIMALS . the 9 crayons and the 8 animal buddies
+ *   PICTURES .......... the colouring pages as data: named regions made of SVG path strings
+ *                       in a 1000×1000 page. Add a picture by adding an entry.
+ *   CONNECTION ........ MP_CONNECT, joining, the offline room, who is host
+ *   PAGE (HOST) ....... the shared page: fills, the party, the next picture. Only the host writes it.
+ *   BUDDIES (HOST) .... the animal helpers. Only the host runs them.
+ *   ME ................ my animal, my crayon, my fills (shown at once), my finger
+ *   SHAPES ............ Path2D per region, hit testing, a "label point" inside every region
+ *   LAYOUT ............ where the picture, crayons and gallery go (portrait and landscape)
+ *   DRAW .............. picture, floods, party, gallery, crayons, fingers, animals, the hand hint
+ *   SOUND ............. soft pentatonic notes, a tune, spoken colour names
+ *   INPUT ............. every finger on its own (pointer events)
+ *   MAIN LOOP
+ *
+ * HOW THE MULTIPLAYER WORKS (a relay room: no server code):
+ *   - Each player writes its OWN entity: `cur` (one JSON field: finger x/y on the page, crayon,
+ *     pressed) up to 10 times a second, `a` (which animal buddy it is) once, `hb` (heartbeat)
+ *     once a second.
+ *   - The HOST is the lowest sessionId among live players (heartbeat seen in the last 3s), worked
+ *     out every frame. Only the host writes the shared fields `page` ({id, v, p: picture, c: one
+ *     letter per region, g: finished pictures, pu: party-until time, s: seed}) and `buddies`.
+ *     A new host adopts both exactly as they are.
+ *   - A tap colours at once on your own screen and sends one intent: "fill" {page, r, c, x, y}.
+ *     The host applies it (its own taps directly: mp.send never comes back) and bumps `v`; later
+ *     fills win. A fill for an older page is ignored. The other players use the same message to
+ *     start the flood from your finger.
+ *   - ?attract plays offline with buddies only (the preview video is recorded from it).
+ *   - Safe for little kids: no names (we never read `mpa-name`), no chat, no scores, no saves.
+ */
+
+// ── CONFIG ──────────────────────────────────────────────────────────────────────────
+const CONFIG = {
+  buddies: 2,                   // animal buddies when one person plays
+  buddiesCrowd: 1,              // buddies when two or more people play
+  attractBuddies: 3,            // buddies in ?attract
+  buddyEvery: [2000, 4000],     // ms a buddy waits between fills while nobody is colouring
+  buddyEveryBusy: [3000, 5000], // ms a buddy waits between fills while a person is colouring
+  buddyWaitMs: 5000,            // a buddy keeps off a part a person's finger was on this recently
+  leaveForKids: 2,              // buddies leave the last this-many blank parts to the people...
+  buddyFinishAfter: 25000,      // ...unless nobody has coloured for this long (ms)
+  buddySpeed: 420,              // buddy finger speed, page units per second
+  partyMs: 4000,                // the finished picture comes alive this long
+  slideMs: 900,                 // the finished picture flies to the gallery while the next slides in
+  floodMs: 380,                 // a fill spreads out from the finger this fast
+  settleMs: 1200,               // my own fill shows this long before the host's page must agree
+  sendGapMs: 90,                // at most one fill message this often (far below the message cap)
+  writeGapMs: 80,               // the host writes the page at most this often
+  galleryKeep: 6,               // finished pictures kept in the gallery strip
+  hintAfterMs: 6000,            // the hand shows again after this long without a touch
+  minHit: 180,                  // smallest hit area across, page units (64px on a 390px phone)
+  hitTol: 60,                   // a tap just off the page still finds the nearest part within this
+  assist: 70,                   // a tap that would change nothing colours a blank part this close instead
+  lineW: 16,                    // outline width, page units
+  speak: true,                  // say colour names and "yay" out loud (speechSynthesis), when it exists
+  volume: 0.22,                 // master volume (0.25 at most)
+  interpMs: 120,                // other fingers are drawn this far behind, so they glide
+  attractFirst: 0,              // ?attract starts on this picture (0 = the butterfly)
+};
+// ?attract: lively buddies, a short party, so 8 seconds show colouring AND a celebration
+const ATTRACT_CONFIG = { buddyEvery: [250, 520], buddySpeed: 1500, partyMs: 2800, slideMs: 700, floodMs: 320, leaveForKids: 0 };
+
+// ── CRAYONS & ANIMALS ───────────────────────────────────────────────────────────────
+// Each crayon has a second cue besides its colour: a white mark on its wrapper.
+const CRAYONS = [
+  { name: "red", c: "#ff5d5d", dark: "#d93f47", mark: "heart" },
+  { name: "orange", c: "#ff9d3a", dark: "#e07a1c", mark: "circle" },
+  { name: "yellow", c: "#ffd83d", dark: "#e6b415", mark: "star" },
+  { name: "green", c: "#5fca6c", dark: "#3ea44e", mark: "leaf" },
+  { name: "blue", c: "#4b9dff", dark: "#2c78d8", mark: "drop" },
+  { name: "purple", c: "#a273ff", dark: "#7e4fe0", mark: "moon" },
+  { name: "pink", c: "#ff8ac4", dark: "#e9629f", mark: "flower" },
+  { name: "brown", c: "#b37b4f", dark: "#8d5a33", mark: "square" },
+  { name: "rainbow", c: null, dark: "#ffffff", mark: "stripes" }, // fills with a rainbow
+];
+const RAINBOW = 8, BLANK = -1;
+const RAINBOW_STOPS = ["#ff6b6b", "#ffa94d", "#ffe066", "#69db7c", "#4dabf7", "#b197fc"];
+const ANIMALS = [ // index i starts with crayon i
+  { kind: "fox", col: "#ff7b5c" }, { kind: "cat", col: "#ffae52" }, { kind: "chick", col: "#ffdc55" }, { kind: "frog", col: "#74d47f" },
+  { kind: "bunny", col: "#86bbff" }, { kind: "mouse", col: "#b694ff" }, { kind: "pig", col: "#ffa3d0" }, { kind: "bear", col: "#c48f62" },
+];
+const INK = "#3b3150", PAPER = "#ffffff";
+
+// ── PICTURES ────────────────────────────────────────────────────────────────────────
+// A picture is a list of named regions in a 1000×1000 page, drawn bottom to top (later ones
+// cover earlier ones, so a sky can sit behind everything). `d` is an SVG path string; the helpers
+// below make common shapes. `in: "name"` clips a region to another one (stripes on a fish).
+// `deco` = extra outline-only lines, `dots` = small dark dots, `eyes` = [x, y, r] (they blink and
+// look at fingers). `word` is said out loud when the picture is finished. Keep every region big:
+// small ones get a bigger hit area automatically, but a toddler still has to see them.
+const circle = (x, y, r) => `M${x - r} ${y}A${r} ${r} 0 1 0 ${x + r} ${y}A${r} ${r} 0 1 0 ${x - r} ${y}Z`;
+const oval = (x, y, rx, ry) => `M${x - rx} ${y}A${rx} ${ry} 0 1 0 ${x + rx} ${y}A${rx} ${ry} 0 1 0 ${x - rx} ${y}Z`;
+const box = (x, y, w, h, r = 0) => `M${x + r} ${y}H${x + w - r}Q${x + w} ${y} ${x + w} ${y + r}V${y + h - r}Q${x + w} ${y + h} ${x + w - r} ${y + h}H${x + r}Q${x} ${y + h} ${x} ${y + h - r}V${y + r}Q${x} ${y} ${x + r} ${y}Z`;
+const star = (x, y, r, k = 0.5, n = 5) => {
+  let d = "";
+  for (let i = 0; i < n * 2; i++) { const a = -Math.PI / 2 + (i * Math.PI) / n, q = i % 2 ? r * k : r; d += (i ? "L" : "M") + (x + Math.cos(a) * q).toFixed(1) + " " + (y + Math.sin(a) * q).toFixed(1); }
+  return d + "Z";
+};
+/** A scalloped flower head: n round petals around (x, y). */
+const bloom = (x, y, r, n = 6) => {
+  const pt = (i) => { const a = -Math.PI / 2 + (i * 2 * Math.PI) / n; return (x + Math.cos(a) * r).toFixed(1) + " " + (y + Math.sin(a) * r).toFixed(1); };
+  const h = (r * Math.sin(Math.PI / n)).toFixed(1);
+  let d = "M" + pt(0);
+  for (let i = 1; i <= n; i++) d += `A${h} ${h} 0 0 1 ${pt(i)}`;
+  return d + "Z";
+};
+/** A petal or leaf from (x, y) outward at `deg` degrees. */
+const petal = (x, y, deg, len, wid) => {
+  const a = (deg * Math.PI) / 180, ux = Math.cos(a), uy = Math.sin(a);
+  const P = (t, s) => (x + ux * len * t - uy * wid * s).toFixed(1) + " " + (y + uy * len * t + ux * wid * s).toFixed(1);
+  return `M${P(0, 0)}C${P(0.3, 1)} ${P(0.95, 0.9)} ${P(1, 0)}C${P(0.95, -0.9)} ${P(0.3, -1)} ${P(0, 0)}Z`;
+};
+/** A puffy cloud sitting on (x, y), about 3s wide and s tall. */
+const cloud = (x, y, s) => `M${x} ${y}A${0.48 * s} ${0.48 * s} 0 0 1 ${x + 0.9 * s} ${y - 0.35 * s}A${0.6 * s} ${0.6 * s} 0 0 1 ${x + 2.1 * s} ${y - 0.4 * s}A${0.49 * s} ${0.49 * s} 0 0 1 ${x + 3 * s} ${y}Z`;
+const CARD = box(0, 0, 1000, 1000, 60); // the whole page (pictures are clipped to it)
+
+const PICTURES = [
+  { name: "butterfly", word: "Butterfly!", regions: [
+    { n: "sky", d: CARD },
+    { n: "sun", d: circle(70, 70, 130) },
+    { n: "grass", d: "M0 830C180 780 330 790 500 830S820 800 1000 820V1000H0Z" },
+    { n: "flower1", d: bloom(130, 905, 72) },
+    { n: "flower2", d: bloom(870, 910, 72) },
+    { n: "wing3", d: "M480 520C330 500 190 560 210 680C230 790 380 780 480 610Z" },
+    { n: "wing4", d: "M520 520C670 500 810 560 790 680C770 790 620 780 520 610Z" },
+    { n: "wing1", d: "M485 440C400 230 250 150 165 210C85 270 125 450 480 505Z" },
+    { n: "wing2", d: "M515 440C600 230 750 150 835 210C915 270 875 450 520 505Z" },
+    { n: "spot1", d: circle(292, 322, 84), in: "wing1" },
+    { n: "spot2", d: circle(708, 322, 84), in: "wing2" },
+    { n: "body", d: oval(500, 565, 62, 200) },
+    { n: "head", d: circle(500, 325, 80) },
+  ], deco: ["M468 255C450 185 410 155 378 152", "M532 255C550 185 590 155 622 152", "M468 362Q500 390 532 362"],
+     dots: [[374, 150, 18], [626, 150, 18], [130, 905, 14], [870, 910, 14]], eyes: [[472, 312, 21], [528, 312, 21]] },
+
+  { name: "fish", word: "Fish!", regions: [
+    { n: "water", d: CARD },
+    { n: "bubbles", d: circle(215, 190, 66) + circle(335, 90, 48) },
+    { n: "sand", d: "M0 860C200 820 420 880 620 845S880 830 1000 850V1000H0Z" },
+    { n: "rock", d: oval(160, 905, 135, 80) },
+    { n: "starfish", d: star(565, 905, 98, 0.56) },
+    { n: "weed", d: "M830 880C790 770 870 700 830 600C810 540 840 480 880 430C930 500 910 560 930 620C960 720 910 790 940 880Z" },
+    { n: "tail", d: "M290 480C205 415 140 345 80 315C40 405 40 575 80 655C140 625 205 555 290 480Z" },
+    { n: "finTop", d: "M360 330C380 160 600 140 700 345Z" },
+    { n: "finBottom", d: "M420 640C420 800 585 820 630 640Z" },
+    { n: "body", d: oval(500, 480, 290, 200) },
+    { n: "stripe1", d: "M360 270C410 380 410 580 360 690H480C530 580 530 380 480 270Z", in: "body" },
+    { n: "stripe2", d: "M545 270C595 380 595 580 545 690H640C690 580 690 380 640 270Z", in: "body" },
+  ], deco: ["M772 530Q752 562 718 552"], eyes: [[712, 430, 36]] },
+
+  { name: "house", word: "House!", regions: [
+    { n: "sky", d: CARD },
+    { n: "sun", d: circle(830, 165, 100) },
+    { n: "cloud", d: cloud(70, 270, 140) },
+    { n: "grass", d: "M0 700C200 650 420 660 600 700S880 730 1000 690V1000H0Z" },
+    { n: "trunk", d: "M812 805C832 720 838 640 828 560H928C918 640 922 720 942 805Z" },
+    { n: "tree", d: "M770 590C700 580 690 480 750 450C740 370 830 330 885 375C935 335 1010 380 990 455C1030 500 1000 590 945 590Z" },
+    { n: "bush", d: "M40 795C15 735 80 695 125 720C150 675 235 690 230 750C270 765 255 820 210 820H70C30 820 25 805 40 795Z" },
+    { n: "path", d: "M395 1000C412 910 435 860 440 800H540C545 860 568 910 585 1000Z" },
+    { n: "wall", d: box(270, 470, 440, 330) },
+    { n: "roof", d: "M222 498L490 272L758 498Z" },
+    { n: "window1", d: box(284, 516, 132, 126, 16) },
+    { n: "window2", d: box(564, 516, 132, 126, 16) },
+    { n: "door", d: box(432, 600, 116, 200, 20) },
+  ], deco: ["M350 516V642M284 579H416", "M630 516V642M564 579H696", "M795 200Q830 228 865 200",
+            "M830 25V45M830 285V305M695 165H715M945 165H965M735 70L750 85M925 70L910 85M735 260L750 245M925 260L910 245"],
+     dots: [[525, 705, 10]], eyes: [[800, 150, 15], [860, 150, 15]] },
+
+  { name: "tractor", word: "Tractor!", regions: [
+    { n: "sky", d: CARD },
+    { n: "cloud", d: cloud(55, 200, 135) },
+    { n: "smoke", d: circle(735, 270, 44) + circle(815, 175, 60) },
+    { n: "ground", d: "M0 770C300 740 700 750 1000 770V1000H0Z" },
+    { n: "pipe", d: box(680, 320, 92, 180, 16) },
+    { n: "cab", d: "M170 670V330Q170 300 200 300H470Q500 300 500 330V670Z" },
+    { n: "window", d: box(232, 355, 206, 124, 22) },
+    { n: "hood", d: box(380, 470, 430, 200, 34) },
+    { n: "wheel1", d: circle(300, 735, 155) },
+    { n: "wheel2", d: circle(710, 760, 132) },
+  ], deco: ["M305 448Q335 466 365 448", circle(300, 735, 60), circle(710, 760, 50)], dots: [[300, 735, 12], [710, 760, 10]], eyes: [[298, 405, 24], [372, 405, 24]] },
+
+  { name: "dinosaur", word: "Dinosaur!", regions: [
+    { n: "sky", d: CARD },
+    { n: "sun", d: circle(140, 150, 95) },
+    { n: "cloud", d: cloud(270, 215, 100) },
+    { n: "ground", d: "M0 810C250 780 500 800 750 790S950 800 1000 810V1000H0Z" },
+    { n: "spikes", d: "M175 560L180 410L300 490Z M290 485L325 335L440 455Z M430 450L505 300L575 445Z M560 450L665 330L670 490Z" },
+    { n: "leg1", d: box(240, 640, 125, 205, 44) },
+    { n: "leg2", d: box(515, 640, 125, 205, 44) },
+    { n: "body", d: "M70 640C150 645 215 600 255 520C315 430 480 410 590 460C680 500 700 600 660 680C620 745 520 752 440 742C340 732 260 722 200 692C140 670 100 668 70 640Z" },
+    { n: "neck", d: "M560 500C590 420 620 340 650 280C670 215 760 185 845 212C915 238 925 322 862 352C810 377 742 362 722 382C702 442 702 522 672 602Z" },
+    { n: "belly", d: oval(440, 690, 185, 82), in: "body" },
+  ], deco: ["M762 330Q805 352 850 330"], dots: [[885, 248, 8]], eyes: [[795, 268, 24]] },
+
+  { name: "rocket", word: "Rocket!", regions: [
+    { n: "space", d: CARD },
+    { n: "moon", d: circle(165, 175, 110) },
+    { n: "stars", d: star(830, 160, 72, 0.48) + star(135, 560, 62, 0.48) + star(865, 520, 62, 0.48) },
+    { n: "planet", d: circle(840, 860, 165) },
+    { n: "flame", d: "M375 640C375 760 445 820 500 925C555 820 625 760 625 640Z" },
+    { n: "flameIn", d: oval(500, 770, 44, 85), in: "flame" },
+    { n: "fin1", d: "M378 470C298 520 252 600 252 715L378 652Z" },
+    { n: "fin2", d: "M622 470C702 520 748 600 748 715L622 652Z" },
+    { n: "body", d: "M500 105C628 208 658 380 648 652H352C342 380 372 208 500 105Z" },
+    { n: "nose", d: "M300 285Q500 215 700 285V0H300Z", in: "body" },
+    { n: "window", d: circle(500, 430, 80) },
+  ], deco: [circle(128, 148, 24), circle(205, 225, 17), "M372 590H628"], eyes: [[477, 425, 16], [523, 425, 16]] },
+
+  { name: "cupcake", word: "Cupcake!", regions: [
+    { n: "wall", d: CARD },
+    { n: "balloon1", d: oval(160, 225, 92, 112) },
+    { n: "balloon2", d: oval(845, 245, 92, 112) },
+    { n: "table", d: box(0, 820, 1000, 200) },
+    { n: "plate", d: oval(500, 858, 385, 82) },
+    { n: "cup", d: "M250 560H750L685 832H315Z" },
+    { n: "frosting", d: "M225 592C165 572 170 482 240 467C215 387 300 337 375 362C390 282 545 257 595 337C675 312 765 372 745 447C825 462 830 577 765 592Z" },
+    { n: "swirl", d: "M380 368C360 285 445 222 515 242C585 215 660 275 612 356Z" },
+    { n: "cherry", d: circle(515, 190, 66) },
+  ], deco: ["M160 337C140 400 180 450 160 525", "M845 357C865 420 825 470 845 545", "M520 126C530 90 560 70 592 66",
+            "M372 600L392 820M500 600V825M628 600L608 820", "M455 735Q500 768 545 735"],
+     eyes: [[430, 680, 25], [570, 680, 25]] },
+
+  { name: "snail", word: "Snail!", regions: [
+    { n: "sky", d: CARD },
+    { n: "sun", d: circle(130, 140, 92) },
+    { n: "cloud", d: cloud(560, 205, 112) },
+    { n: "grass", d: "M0 780C250 740 500 770 750 750S950 760 1000 770V1000H0Z" },
+    { n: "flower", d: bloom(105, 615, 66) },
+    { n: "leaf", d: "M555 945C610 815 790 805 860 890C785 970 660 985 555 945Z" },
+    { n: "body", d: "M150 800C108 800 100 738 160 735H690C740 735 760 690 770 610C780 520 882 512 905 590C930 680 880 802 760 806Z" },
+    { n: "shell", d: circle(445, 530, 235) },
+    { n: "shell2", d: circle(455, 545, 120) },
+  ], deco: ["M455 545C455 515 500 515 500 550C500 595 430 600 425 545C420 480 520 470 535 545", "M800 548C790 480 785 420 792 372", "M868 556C880 490 890 442 902 388", "M845 655Q872 675 897 655", "M105 690V770"],
+     dots: [[105, 615, 13]], eyes: [[792, 360, 27], [903, 375, 27]] },
+
+  { name: "sailboat", word: "Boat!", regions: [
+    { n: "sky", d: CARD },
+    { n: "sun", d: circle(150, 150, 92) },
+    { n: "cloud", d: cloud(675, 175, 102) },
+    { n: "cloud2", d: cloud(15, 480, 86) },
+    { n: "sea", d: "M0 640C120 610 240 670 360 640S600 610 720 640S900 670 1000 640V1000H0Z" },
+    { n: "sail1", d: "M478 222V600H236C266 450 358 320 478 222Z" },
+    { n: "sail2", d: "M522 168V600H808C788 440 688 280 522 168Z" },
+    { n: "flag", d: "M505 158V36L690 97Z" },
+    { n: "hull", d: "M165 640H835C795 762 712 798 627 798H373C288 798 205 762 165 640Z" },
+    { n: "waves", d: "M0 860C120 830 240 890 360 860S600 830 720 860S900 890 1000 860V1000H0Z" },
+  ], deco: ["M500 150V640", "M175 320Q200 295 225 320Q250 295 275 320", "M470 748Q500 768 530 748"],
+     eyes: [[430, 702, 21], [570, 702, 21]] },
+
+  { name: "flower", word: "Flower!", regions: [
+    { n: "sky", d: CARD },
+    { n: "sun", d: circle(865, 135, 92) },
+    { n: "grass", d: "M0 800C250 760 500 790 750 770S950 780 1000 790V1000H0Z" },
+    { n: "stem", d: "M450 965C440 820 465 700 450 560H550C535 700 560 820 550 965Z" },
+    { n: "leaf1", d: petal(462, 840, 198, 300, 105) },
+    { n: "leaf2", d: petal(538, 745, -18, 290, 105) },
+    ...[0, 60, 120, 180, 240, 300].map((deg, i) => ({ n: "petal" + (i + 1), d: petal(500, 380, deg - 90, 275, 122) })),
+    { n: "middle", d: circle(500, 380, 118) },
+  ], deco: ["M455 425Q500 460 545 425"], eyes: [[458, 365, 23], [542, 365, 23]] },
+];
+
+// ── CONNECTION ──────────────────────────────────────────────────────────────────────
+// The builder fills these in for this game. Downloaded from GitHub? Put your own pk_ key here.
+const MP_CONNECT = {
+  key: 'pk_REPLACE_ME',
+  room: 'color-buddies',
+  endpoint: 'wss://live.multiplayeragent.com',
+  apiUrl: 'https://api.multiplayeragent.com',
+};
+const ATTRACT = new URLSearchParams(location.search).has("attract");
+
+/** Same shape as the SDK client, kept in this tab: offline play and ?attract. */
+function localRoom() {
+  const id = "local", state = { entities: { players: { [id]: {} } }, shared: {} }, subs = [];
+  let queued = false;
+  const emit = () => { if (!queued) { queued = true; queueMicrotask(() => { queued = false; subs.forEach((f) => f(state)); }); } };
+  const put = (o, k, v) => { if (typeof k === "object") Object.assign(o, k); else o[k] = v; emit(); };
+  return {
+    sessionId: id, state, offline: true,
+    me: { set: (k, v) => put(state.entities.players[id], k, v) },
+    setShared: (k, v) => put(state.shared, k, v),
+    onState: (f) => { subs.push(f); f(state); }, onJoin() {}, onLeave() {}, on() {}, send() {},
+    onDisconnect() {}, onReconnect() {}, leave: async () => {},
+  };
+}
+
+async function connect() {
+  if (ATTRACT || typeof MP === "undefined") return localRoom();
+  try {
+    const join = MP.join({ ...MP_CONNECT });
+    const mp = await Promise.race([join, new Promise((_, no) => setTimeout(() => no(new Error("timed out")), 10000))]);
+    window.mp = mp; // the builder calls window.mp.leave() when the page closes
+    return mp;
+  } catch (e) {
+    console.warn("Playing offline:", e && e.message);
+    return localRoom();
+  }
+}
+
+const parse = (v, fallback) => { if (typeof v !== "string") return fallback; try { return JSON.parse(v); } catch { return fallback; } };
+const memo = new Map();
+/** A shared JSON field, parsed once per change (read-only: never mutate what this returns). */
+function shared(key, fallback, map = (v) => v) {
+  const raw = S.shared[key], m = memo.get(key);
+  if (m && m.raw === raw) return m.v;
+  const v = map(parse(raw, fallback));
+  memo.set(key, { raw, v });
+  return v;
+}
+let net = null;      // the room client (real or local)
+let S = { entities: { players: {} }, shared: {} }; // latest state
+const seenHb = new Map(); // sessionId -> { hb, at } on OUR clock
+
+/** Players whose heartbeat moved in the last 3s (plus us), sorted by sessionId. */
+function livePlayers() {
+  const now = performance.now(), out = [];
+  for (const [id, p] of Object.entries(S.entities.players || {})) {
+    const s = seenHb.get(id);
+    if (!s || s.hb !== p.hb) seenHb.set(id, { hb: p.hb, at: now });
+    if (id === net.sessionId || now - seenHb.get(id).at < 3000) out.push(id);
+  }
+  return out.sort();
+}
+let frameAt = 0, wokeAt = -1e9; // my loop's last frame, and when it last woke from a stall (or joined)
+/** Never while my own loop is stalled, nor for 0.7s after it wakes: the room moved on without me, so the newer state lands first. */
+const isHost = () => livePlayers()[0] === net.sessionId && performance.now() - frameAt < 1000 && performance.now() - wokeAt > 700;
+
+// ── PAGE (HOST) ─────────────────────────────────────────────────────────────────────
+const rnd = (a, b) => a + Math.random() * (b - a);
+const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+function mulberry32(a) { return () => { a |= 0; a = (a + 0x6d2b79f5) | 0; let t = Math.imul(a ^ (a >>> 15), 1 | a); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) / 4294967296; }; }
+const blankCols = (p) => PICTURES[p].regions.map(() => BLANK);
+// colours on the wire: one letter per region, "." = blank, "a" = crayon 0 … (never digits: they'd arrive as a number)
+const encodeCols = (cols) => cols.map((c) => (c < 0 ? "." : String.fromCharCode(97 + c))).join("");
+function decodeCols(s, n) {
+  const out = [];
+  for (let i = 0; i < n; i++) { const c = typeof s === "string" && i < s.length ? s.charCodeAt(i) - 97 : -1; out.push(c >= 0 && c < CRAYONS.length ? c : BLANK); }
+  return out;
+}
+/** The page from state (or null): { id, v, p, cols, g, pu, s }. */
+function decodePage(o) {
+  if (!o || typeof o !== "object" || !PICTURES[o.p]) return null;
+  return { id: +o.id || 0, v: +o.v || 0, p: o.p, cols: decodeCols(o.c, PICTURES[o.p].regions.length),
+    g: Array.isArray(o.g) ? o.g.filter((e) => Array.isArray(e) && PICTURES[e[0]] && typeof e[1] === "string") : [], pu: +o.pu || 0, s: +o.s || 0 };
+}
+const wirePage = (P) => ({ id: P.id, v: P.v, p: P.p, c: encodeCols(P.cols), g: P.g, pu: P.pu, s: P.s });
+/** The next picture: seeded by the page id, so any host picks the same one; never one of the last few. */
+function pickPicture(id, seed, recent) {
+  const r = mulberry32(seed * 7919 + id), options = PICTURES.map((_, i) => i).filter((i) => !recent.includes(i));
+  return options[Math.floor(r() * options.length)];
+}
+
+const host = { was: false, page: null, dirty: false, lastWrite: 0, startedAt: 0, lastHumanFill: -1e9, touchedAt: [], lastScan: 0,
+  bots: new Map(), lastBots: 0, botsJson: "", lastSpawn: 0 };
+
+/** Become host: take over the page and the buddies exactly as state has them. */
+function adoptPage(now) {
+  const cur = shared("page", null, decodePage);
+  if (cur) host.page = { ...cur, cols: cur.cols.slice(), g: cur.g.slice() };
+  else {
+    const s = Math.floor(Math.random() * 1e6), p = ATTRACT ? CONFIG.attractFirst : pickPicture(1, s, []);
+    host.page = { id: 1, v: 0, p, cols: blankCols(p), g: [], pu: 0, s };
+    host.dirty = true;
+  }
+  host.was = true; host.startedAt = now; host.touchedAt = [];
+  host.bots.clear();
+  for (const b of parse(S.shared.buddies, [])) {
+    if (!b || typeof b.i !== "string") continue;
+    host.bots.set(b.i, { id: b.i, a: +b.a || 0, k: +b.k || 0, x: +b.x || 500, y: +b.y || 900, hx: +b.x || 500, hy: +b.y || 900,
+      phase: "rest", r: -1, tx: 0, ty: 0, nextAt: now + rnd(800, 1600), tapUntil: 0, cheerUntil: 0 });
+  }
+}
+
+/** A "fill" intent (or my own tap, or a buddy's): colour region r with crayon c on the current page. Later fills win. */
+function applyFill(from, m) {
+  const P = host.page;
+  if (!P || !m || +m.page !== P.id || P.pu) return; // an older page, or the party has started: ignore
+  const r = Math.floor(+m.r), c = Math.floor(+m.c);
+  if (!(r >= 0 && r < P.cols.length && c >= 0 && c < CRAYONS.length)) return;
+  if (from !== "bot") { const now = performance.now(); host.lastHumanFill = now; host.touchedAt[r] = now; cheer(now); }
+  if (P.cols[r] === c) return;
+  P.cols[r] = c;
+  host.dirty = true;
+}
+
+/** Party over: the finished picture goes to the front of the gallery, a blank one comes in. */
+function nextPage(now) {
+  const P = host.page, g = [[P.p, encodeCols(P.cols)], ...P.g].slice(0, CONFIG.galleryKeep);
+  const p = pickPicture(P.id + 1, P.s, [P.p, ...P.g.slice(0, 2).map((e) => e[0])]);
+  host.page = { id: P.id + 1, v: P.v, p, cols: blankCols(p), g, pu: 0, s: P.s };
+  host.dirty = true; host.startedAt = now; host.touchedAt = [];
+  for (const b of host.bots.values()) { b.phase = "rest"; b.nextAt = now + CONFIG.slideMs + rnd(300, 900); }
+}
+
+function writePage(now) {
+  const cur = shared("page", null, decodePage);
+  if (cur && cur.v > host.page.v) { adoptPage(now); return; } // someone newer wrote it: never write an older version over it
+  host.page.v++; host.dirty = false; host.lastWrite = now;
+  net.setShared("page", JSON.stringify(wirePage(host.page)));
+}
+
+/** Which parts people's fingers are on, so buddies keep off them for a while. */
+function scanTouches(now) {
+  if (now - host.lastScan < 250) return;
+  host.lastScan = now;
+  for (const f of fingers) if (!f.bot) { const r = regionAt(host.page.p, f.x, f.y); if (r >= 0) host.touchedAt[r] = now; }
+}
+
+function hostTick(dt, now) {
+  if (!host.was) adoptPage(now);
+  const P = host.page, humans = ATTRACT ? 0 : livePlayers().length;
+  if (!P.pu && P.cols.every((c) => c >= 0)) { P.pu = Date.now() + CONFIG.partyMs; host.dirty = true; } // all coloured: party!
+  else if (P.pu && Date.now() >= P.pu) nextPage(now);
+  scanTouches(now);
+  buddyTick(dt, now, humans);
+  if (host.dirty && now - host.lastWrite > CONFIG.writeGapMs) writePage(now);
+  if (now - host.lastBots > 100) { // ~10/s, one message for every buddy
+    host.lastBots = now;
+    const json = JSON.stringify([...host.bots.values()].map((b) => ({ i: b.id, a: b.a, k: b.k, x: Math.round(b.x), y: Math.round(b.y), d: now < b.tapUntil ? 1 : 0, j: now < b.cheerUntil ? 1 : 0 })));
+    if (json !== host.botsJson) { host.botsJson = json; net.setShared("buddies", json); }
+  }
+}
+
+// ── BUDDIES (HOST) ──────────────────────────────────────────────────────────────────
+// Buddies colour blank parts only, slowly, with their own crayon. They keep off parts a person is
+// touching, leave the last two blank parts for the people, and cheer when a person colours.
+function spawnBuddy(now) {
+  const used = new Set([...host.bots.values()].map((b) => b.a));
+  for (const f of fingers) if (!f.bot) used.add(f.a);
+  if (!ATTRACT) used.add(me.a);
+  let a = ANIMALS.findIndex((_, i) => !used.has(i));
+  if (a < 0) a = Math.floor(Math.random() * ANIMALS.length);
+  const id = "b" + Math.random().toString(36).slice(2, 6), left = host.bots.size % 2 === 0;
+  host.bots.set(id, { id, a, k: a % 8, x: left ? -80 : 1080, y: rnd(500, 850), hx: left ? 160 : 840, hy: rnd(720, 880),
+    phase: "rest", r: -1, tx: 0, ty: 0, nextAt: now + rnd(...CONFIG.buddyEvery), tapUntil: 0, cheerUntil: 0 });
+}
+function cheer(now) { for (const b of host.bots.values()) if (Math.random() < 0.6) b.cheerUntil = now + 1100; }
+function wander(b) { b.hx = clamp(b.x + rnd(-90, 90), 70, 930); b.hy = clamp(b.y + rnd(-90, 90), 70, 930); }
+/** Glide toward (tx, ty); true when there. */
+function moveBuddy(b, tx, ty, speed, dt) {
+  const dx = tx - b.x, dy = ty - b.y, d = Math.hypot(dx, dy);
+  if (d < 3) return true;
+  const step = Math.min(d, Math.max(speed * 0.2, Math.min(speed, d * 5)) * dt);
+  b.x += (dx / d) * step; b.y += (dy / d) * step;
+  return d - step < 3;
+}
+
+function buddyTick(dt, now, humans) {
+  const P = host.page, G = shapes(P.p);
+  const want = ATTRACT ? CONFIG.attractBuddies : humans <= 1 ? CONFIG.buddies : CONFIG.buddiesCrowd;
+  if (host.bots.size < want && now - host.lastSpawn > 700) { spawnBuddy(now); host.lastSpawn = now; }
+  while (host.bots.size > want) host.bots.delete([...host.bots.keys()].pop());
+  const blanks = [];
+  for (let r = 0; r < P.cols.length; r++) if (P.cols[r] < 0) blanks.push(r);
+  const idle = now - Math.max(host.lastHumanFill, host.startedAt) > CONFIG.buddyFinishAfter; // nobody has coloured in a while
+  const keep = !ATTRACT && humans > 0 && !idle ? CONFIG.leaveForKids : 0;
+  const busy = new Set([...host.bots.values()].filter((b) => b.phase === "go").map((b) => b.r));
+  for (const b of host.bots.values()) {
+    if (P.pu) { b.cheerUntil = now + 300; b.phase = "rest"; moveBuddy(b, b.hx, b.hy, CONFIG.buddySpeed * 0.4, dt); continue; } // party: dance
+    if (b.phase === "rest") {
+      moveBuddy(b, b.hx, b.hy, CONFIG.buddySpeed * 0.35, dt);
+      if (now < b.nextAt) continue;
+      const free = blanks.filter((r) => !busy.has(r) && (idle || now - (host.touchedAt[r] ?? -1e9) > CONFIG.buddyWaitMs));
+      if (blanks.length <= keep || !free.length) { b.nextAt = now + 900; wander(b); continue; }
+      b.r = free[Math.floor(Math.random() * free.length)]; busy.add(b.r);
+      const lp = G.label[b.r], j = Math.min(G.rad[b.r] * 0.4, 50);
+      b.tx = lp.x + rnd(-j, j); b.ty = lp.y + rnd(-j, j);
+      if (Math.random() < 0.65) b.k = Math.random() < 0.1 ? RAINBOW : Math.floor(Math.random() * 8);
+      b.phase = "go";
+    } else if (b.phase === "go") {
+      if (P.cols[b.r] >= 0) { b.phase = "rest"; b.nextAt = now + 500; wander(b); continue; } // someone coloured it first: no fuss
+      if (moveBuddy(b, b.tx, b.ty, CONFIG.buddySpeed, dt)) {
+        hints.set(b.r, { x: b.x, y: b.y, at: now, page: P.id });
+        applyFill("bot", { page: P.id, r: b.r, c: b.k });
+        b.tapUntil = now + 320; b.phase = "tap";
+      }
+    } else if (b.phase === "tap" && now > b.tapUntil) {
+      b.phase = "rest"; wander(b);
+      const kidBusy = humans > 0 && now - host.lastHumanFill < 12000;
+      b.nextAt = now + rnd(...(kidBusy ? CONFIG.buddyEveryBusy : CONFIG.buddyEvery));
+    }
+  }
+}
+
+// ── ME ──────────────────────────────────────────────────────────────────────────────
+const me = { a: 0, k: 0, px: 500, py: 1200, lastAt: -1e9, curAt: 0, curDirty: false, mouse: false }; // cur is first sent on my first touch
+const pending = new Map(); // region -> { c, page, until }: my fill, shown until the host's page agrees (or settleMs passes)
+const outbox = new Map();  // region -> the "fill" message still to send (one every sendGapMs)
+const hints = new Map();   // region -> { x, y, at, page, mine }: where the next flood of that region starts
+let lastSend = 0;
+
+/** Two people joined at once as one animal (or a buddy is mine): the one with the higher sessionId picks another. */
+function fixAnimal() {
+  const live = new Set(livePlayers()), botA = buddyList(performance.now()).map((b) => b.a);
+  const others = Object.entries(S.entities.players || {}).filter(([id]) => id !== net.sessionId && live.has(id));
+  if (!others.some(([id, p]) => Number(p.a) === me.a && id < net.sessionId) && !botA.includes(me.a)) return;
+  const taken = new Set([...others.map(([, p]) => Number(p.a)), ...botA]), free = ANIMALS.findIndex((_, i) => !taken.has(i));
+  if (free >= 0) { me.a = free; net.me.set("a", free); }
+}
+
+/** My tap on region r: colour it now on my screen, tell the host. */
+function doFill(r, x, y) {
+  const P = pageNow();
+  if (!P || P.pu) return;
+  hints.set(r, { x, y, at: performance.now(), page: P.id, mine: true });
+  if (isHost()) applyFill(net.sessionId, { page: P.id, r, c: me.k });
+  else pending.set(r, { c: me.k, page: P.id, until: Infinity });
+  outbox.set(r, { page: P.id, r, c: me.k, x: Math.round(x), y: Math.round(y) });
+}
+
+/** The page as I should show it: the host's colours with my own unconfirmed fills on top. */
+function effective(P, now) {
+  const out = P.cols.slice();
+  for (const [r, q] of pending) {
+    if (q.page !== P.id || P.cols[r] === q.c || now > q.until) { pending.delete(r); continue; } // agreed, or settled the host's way
+    out[r] = q.c;
+  }
+  return out;
+}
+
+function myTick(now) {
+  if (outbox.size && now - lastSend > CONFIG.sendGapMs) {
+    lastSend = now;
+    const [r, msg] = outbox.entries().next().value;
+    outbox.delete(r);
+    net.send("fill", msg);
+    const q = pending.get(r);
+    if (q) q.until = now + CONFIG.settleMs;
+  }
+  if (!ATTRACT && me.curDirty && now - me.curAt > 100) { // my finger, ~10/s while it moves
+    me.curAt = now; me.curDirty = false;
+    net.me.set("cur", JSON.stringify({ x: Math.round(me.px), y: Math.round(me.py), k: me.k, d: pointers.size ? 1 : 0 }));
+  }
+}
+
+// ── SHAPES ──────────────────────────────────────────────────────────────────────────
+const HIT = document.createElement("canvas").getContext("2d"); // hit tests in page units (identity transform)
+const shapeCache = new Map();
+function inRegion(G, r, x, y) { const par = G.parent[r]; return HIT.isPointInPath(G.paths[r], x, y) && (par < 0 || HIT.isPointInPath(G.paths[par], x, y)); }
+/** The region you SEE at (x, y): the topmost one containing it. */
+function topAt(G, x, y) {
+  if (!HIT.isPointInPath(G.card, x, y)) return -1;
+  for (let r = G.paths.length - 1; r >= 0; r--) if (inRegion(G, r, x, y)) return r;
+  return -1;
+}
+
+/** Path2D for every region, plus a label point (the spot deepest inside what you see of it), its size and box. */
+function shapes(pi) {
+  let G = shapeCache.get(pi);
+  if (G) return G;
+  const pic = PICTURES[pi], names = pic.regions.map((r) => r.n), n = names.length;
+  G = { pic, card: new Path2D(CARD), paths: pic.regions.map((r) => new Path2D(r.d)), parent: pic.regions.map((r) => (r.in ? names.indexOf(r.in) : -1)),
+    deco: (pic.deco || []).map((d) => new Path2D(d)), label: [], rad: [], bbox: [], pad: [], area: [] };
+  shapeCache.set(pi, G);
+  const N = 50, step = 1000 / N, lab = new Int16Array(N * N), D = new Float32Array(N * N);
+  for (let j = 0; j < N; j++) for (let i = 0; i < N; i++) lab[j * N + i] = topAt(G, (i + 0.5) * step, (j + 0.5) * step);
+  for (let j = 0; j < N; j++) for (let i = 0; i < N; i++) { // distance to the nearest cell of another region (chamfer)
+    const k = j * N + i, l = lab[k];
+    D[k] = i === 0 || j === 0 || i === N - 1 || j === N - 1 || lab[k - 1] !== l || lab[k + 1] !== l || lab[k - N] !== l || lab[k + N] !== l ? 1 : 1e9;
+  }
+  for (let j = 1; j < N; j++) for (let i = 1; i < N - 1; i++) { const k = j * N + i; D[k] = Math.min(D[k], D[k - 1] + 1, D[k - N] + 1, D[k - N - 1] + 1.414, D[k - N + 1] + 1.414); }
+  for (let j = N - 2; j >= 0; j--) for (let i = N - 2; i > 0; i--) { const k = j * N + i; D[k] = Math.min(D[k], D[k + 1] + 1, D[k + N] + 1, D[k + N + 1] + 1.414, D[k + N - 1] + 1.414); }
+  for (let r = 0; r < n; r++) { G.label[r] = null; G.rad[r] = 0; G.bbox[r] = [1e9, 1e9, -1e9, -1e9]; G.area[r] = 0; }
+  for (let k = 0; k < N * N; k++) {
+    const r = lab[k]; if (r < 0) continue;
+    const x = ((k % N) + 0.5) * step, y = (Math.floor(k / N) + 0.5) * step, b = G.bbox[r], rad = (D[k] - 0.5) * step;
+    G.area[r]++;
+    b[0] = Math.min(b[0], x - step); b[1] = Math.min(b[1], y - step); b[2] = Math.max(b[2], x + step); b[3] = Math.max(b[3], y + step);
+    if (rad > G.rad[r] || !G.label[r]) { G.rad[r] = rad; G.label[r] = { x, y }; }
+  }
+  // of the deepest cells, the one nearest their middle (a single deepest cell can sit off-centre)
+  const deep = G.label.map(() => []), at = (k) => ({ x: ((k % N) + 0.5) * step, y: (Math.floor(k / N) + 0.5) * step });
+  for (let k = 0; k < N * N; k++) { const r = lab[k]; if (r >= 0 && (D[k] - 0.5) * step >= G.rad[r] - 1) deep[r].push(at(k)); }
+  for (let r = 0; r < n; r++) {
+    if (deep[r].length) {
+      const mx = deep[r].reduce((s, p) => s + p.x, 0) / deep[r].length, my = deep[r].reduce((s, p) => s + p.y, 0) / deep[r].length;
+      G.label[r] = deep[r].reduce((b, p) => ((p.x - mx) ** 2 + (p.y - my) ** 2 < (b.x - mx) ** 2 + (b.y - my) ** 2 ? p : b));
+    }
+    if (!G.label[r]) { G.label[r] = { x: 500, y: 500 }; G.bbox[r] = [0, 0, 1000, 1000]; } // hidden entirely: a picture bug (the test finds it)
+    G.pad[r] = Math.max(0, (CONFIG.minHit - 2 * G.rad[r]) / 2); // a small part reaches out this far around its edge
+  }
+  return G;
+}
+
+/** The region a finger at page point (x, y) means: what you see there, a small part close by, or the nearest part just off the page. */
+function regionAt(pi, x, y) {
+  const G = shapes(pi), r0 = topAt(G, x, y);
+  for (let r = G.paths.length - 1; r > r0; r--) { // only small parts drawn above what you touched, and clearly smaller than it
+    if (!G.pad[r] || (r0 >= 0 && G.pad[r0] > 0 && G.rad[r0] < G.rad[r] * 2)) continue;
+    HIT.lineWidth = G.pad[r] * 2;
+    if (HIT.isPointInStroke(G.paths[r], x, y)) return r;
+  }
+  if (r0 >= 0) return r0;
+  HIT.lineWidth = CONFIG.hitTol * 2;
+  for (let r = G.paths.length - 1; r >= 0; r--) if (HIT.isPointInStroke(G.paths[r], x, y)) return r;
+  return -1;
+}
+/** A blank region within `reach` of (x, y), for a tap that would otherwise change nothing (the last few parts are easy to get). */
+function blankNear(pi, cols, x, y, reach) {
+  const G = shapes(pi);
+  HIT.lineWidth = reach * 2;
+  for (let r = G.paths.length - 1; r >= 0; r--) if (cols[r] < 0 && HIT.isPointInStroke(G.paths[r], x, y)) return r;
+  return -1;
+}
+
+// ── LAYOUT ──────────────────────────────────────────────────────────────────────────
+const cv = document.getElementById("game"), ctx = cv.getContext("2d");
+let W = 0, H = 0, DPR = 1;
+const L = { side: false, pic: { x: 0, y: 0, size: 1, s: 0.001 }, cells: [], tray: null, gal: { x: 0, y: 0, t: 50, vertical: false, max: 1 } };
+const safe = { t: 0, r: 0, b: 0, l: 0 };
+function fit() { DPR = Math.min(2, devicePixelRatio || 1); W = innerWidth; H = innerHeight; cv.width = Math.round(W * DPR); cv.height = Math.round(H * DPR); layout(); }
+addEventListener("resize", fit); addEventListener("orientationchange", fit);
+
+/** Portrait: gallery strip on top, the picture, crayons along the bottom. Landscape: gallery left, picture, crayons right. */
+function layout() {
+  const sp = getComputedStyle(document.getElementById("safe"));
+  safe.t = parseFloat(sp.paddingTop) || 0; safe.r = parseFloat(sp.paddingRight) || 0; safe.b = parseFloat(sp.paddingBottom) || 0; safe.l = parseFloat(sp.paddingLeft) || 0;
+  const top = Math.max(10, safe.t + 8), bottom = Math.max(28, safe.b + 10), left = Math.max(16, safe.l + 8), right = Math.max(16, safe.r + 8), n = CRAYONS.length;
+  L.side = W > H * 1.15;
+  document.body.classList.toggle("side", L.side);
+  L.cells = [];
+  if (!L.side) {
+    const rows = Math.ceil(n / Math.max(4, Math.floor((W - left - right) / 66))), per = Math.ceil(n / rows);
+    const cw = (W - left - right) / per, ch = Math.min(118, cw * 1.5), trayTop = H - bottom - rows * ch;
+    for (let i = 0; i < n; i++) {
+      const row = Math.floor(i / per), col = i % per, inRow = Math.min(per, n - row * per), x0 = left + (W - left - right - inRow * cw) / 2;
+      L.cells.push({ x: x0 + col * cw, y: trayTop + row * ch, w: cw, h: ch });
+    }
+    L.tray = { x: left - 6, y: trayTop - ch * 0.08, w: W - left - right + 12, h: rows * ch + ch * 0.08 + 6 };
+    const t = Math.round(clamp(H * 0.07, 44, 70));
+    L.gal = { x: left, y: top, t, vertical: false, max: Math.max(1, Math.floor((W - left - right - 60) / (t + 8))) };
+    const y0 = top + t + 12, y1 = trayTop - 12 - ch * 0.24, size = Math.max(100, Math.min(W - left - right, y1 - y0));
+    L.pic = { x: (W - size) / 2, y: y0 + Math.max(0, (y1 - y0 - size) / 2), size };
+  } else {
+    const cols = Math.ceil(n / Math.max(4, Math.floor((H - top - bottom) / 62))), per = Math.ceil(n / cols);
+    const ch = (H - top - bottom) / per, cw = Math.min(130, ch * 1.6), trayLeft = W - right - cols * cw;
+    for (let i = 0; i < n; i++) {
+      const col = Math.floor(i / per), row = i % per, inCol = Math.min(per, n - col * per), y0 = top + (H - top - bottom - inCol * ch) / 2;
+      L.cells.push({ x: trayLeft + col * cw, y: y0 + row * ch, w: cw, h: ch });
+    }
+    L.tray = { x: trayLeft - cw * 0.08, y: top - 6, w: cols * cw + cw * 0.08 + 6, h: H - top - bottom + 12 };
+    const t = Math.round(clamp(W * 0.06, 44, 70));
+    L.gal = { x: left, y: top + 58, t, vertical: true, max: Math.max(1, Math.floor((H - top - 58 - bottom) / (t + 8))) };
+    const x0 = left + t + 14, x1 = trayLeft - 12 - cw * 0.24, size = Math.max(100, Math.min(x1 - x0, H - top - bottom));
+    L.pic = { x: x0 + Math.max(0, (x1 - x0 - size) / 2), y: top + Math.max(0, (H - top - bottom - size) / 2), size };
+  }
+  L.pic.s = L.pic.size / 1000;
+  L.multi = L.side ? L.cells.some((c) => c.x !== L.cells[0].x) : L.cells.some((c) => c.y !== L.cells[0].y);
+}
+const toScreen = (x, y) => ({ x: L.pic.x + x * L.pic.s, y: L.pic.y + y * L.pic.s });
+const toPage = (sx, sy) => ({ x: (sx - L.pic.x) / L.pic.s, y: (sy - L.pic.y) / L.pic.s });
+const galSlot = (i) => (L.gal.vertical ? { x: L.gal.x, y: L.gal.y + i * (L.gal.t + 8) } : { x: L.gal.x + i * (L.gal.t + 8), y: L.gal.y });
+function crayonAt(sx, sy) {
+  for (let i = 0; i < L.cells.length; i++) { const c = L.cells[i]; if (sx >= c.x - 4 && sx <= c.x + c.w + 4 && sy >= c.y - 4 && sy <= c.y + c.h + 4) return i; }
+  for (let i = L.cells.length - 1; i >= 0; i--) { // then a bigger zone: toward the picture (the raised crayon) and out to the screen edge
+    const c = L.cells[i], gx = L.side ? c.w * 0.3 : 4, gy = L.side ? 4 : c.h * 0.3;
+    if (sx >= c.x - gx && sx <= c.x + c.w + (L.side ? W : 4) && sy >= c.y - gy && sy <= c.y + c.h + (L.side ? 4 : H)) return i;
+  }
+  return -1;
+}
+function galleryAt(sx, sy, count) {
+  for (let i = 0; i < count; i++) { const s = galSlot(i); if (sx >= s.x - 4 && sx <= s.x + L.gal.t + 4 && sy >= s.y - 4 && sy <= s.y + L.gal.t + 4) return i; }
+  return -1;
+}
+
+// ── DRAW ────────────────────────────────────────────────────────────────────────────
+const view = { id: null, p: -1, disp: [], flood: [], partyAt: 0, leaving: null, slideAt: 0, giggleAt: -1e9 };
+let fingers = [];          // every finger this frame, in page units: buddies, other people, me
+let glowUntil = 0, misses = 0, lastInputAt = -1e9, hintFrom = 0;
+const parts = [];          // particles (screen px)
+const galPoke = [];        // gallery slot -> when it was tapped (it hops)
+const crayonLift = CRAYONS.map(() => ({ y: 0, v: 0 }));
+const easeOut = (t) => 1 - Math.pow(1 - t, 3), easeInOut = (t) => (t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2);
+const easeOutBack = (t) => 1 + 2.2 * Math.pow(t - 1, 3) + 1.2 * Math.pow(t - 1, 2);
+const pageNow = () => (isHost() ? host.page : shared("page", null, decodePage));
+
+function rr(c, x, y, w, h, r) { c.beginPath(); c.moveTo(x + r, y); c.arcTo(x + w, y, x + w, y + h, r); c.arcTo(x + w, y + h, x, y + h, r); c.arcTo(x, y + h, x, y, r); c.arcTo(x, y, x + w, y, r); c.closePath(); }
+/** Fill style for crayon `col` on region r (blank is paper; rainbow is a gradient across the region). */
+function paint(c, G, r, col) {
+  if (col < 0) return PAPER;
+  if (col !== RAINBOW) return CRAYONS[col].c;
+  const b = G.bbox[r], g = c.createLinearGradient(b[0], b[1], b[2], b[3]);
+  RAINBOW_STOPS.forEach((s, i) => g.addColorStop(i / (RAINBOW_STOPS.length - 1), s));
+  return g;
+}
+const cssOf = (col) => (col < 0 ? "#ffe28a" : col === RAINBOW ? RAINBOW_STOPS[Math.floor(Math.random() * 6)] : CRAYONS[col].c);
+
+/** Draw picture pi in page units (the caller sets the transform). o: { floods, now, glow, line, look, blinkFast }. */
+function drawPicture(c, pi, cols, o = {}) {
+  const G = shapes(pi), pic = G.pic, line = o.line || CONFIG.lineW;
+  c.save();
+  c.clip(G.card);
+  c.lineJoin = "round"; c.lineCap = "round"; c.strokeStyle = INK; c.lineWidth = line;
+  for (let r = 0; r < G.paths.length; r++) {
+    const par = G.parent[r], f = o.floods && o.floods[r];
+    c.save();
+    if (par >= 0) c.clip(G.paths[par]);
+    if (f) { // the new colour spreads out from the finger over the old one
+      const k = easeOut(Math.min(1, (o.now - f.t0) / CONFIG.floodMs));
+      c.fillStyle = paint(c, G, r, f.from); c.fill(G.paths[r]);
+      c.save(); c.clip(G.paths[r]);
+      c.fillStyle = paint(c, G, r, cols[r]);
+      c.beginPath(); c.arc(f.x, f.y, Math.max(1, f.rad * k), 0, Math.PI * 2); c.fill();
+      c.globalAlpha = 0.35 * (1 - k); c.beginPath(); c.arc(f.x, f.y, f.rad * k + 30, 0, Math.PI * 2); c.fill();
+      c.restore();
+    } else { c.fillStyle = paint(c, G, r, cols[r]); c.fill(G.paths[r]); }
+    if (o.glow && cols[r] < 0) { c.fillStyle = `rgba(255, 205, 70, ${o.glow})`; c.fill(G.paths[r]); }
+    c.stroke(G.paths[r]);
+    c.restore();
+    if (par >= 0) c.stroke(G.paths[par]); // keep the parent's outline whole
+  }
+  c.restore();
+  c.lineJoin = "round"; c.lineCap = "round"; c.strokeStyle = INK;
+  c.lineWidth = line * 0.8;
+  for (const d of G.deco) c.stroke(d);
+  c.fillStyle = INK;
+  for (const [x, y, r] of pic.dots || []) { c.beginPath(); c.arc(x, y, r, 0, Math.PI * 2); c.fill(); }
+  (pic.eyes || []).forEach(([x, y, r], i) => drawEye(c, x, y, r, i, o, line));
+  c.lineWidth = line * 1.3; c.stroke(G.card);
+}
+
+function drawEye(c, x, y, r, i, o, line) {
+  const t = (o.now || 0) / 1000, period = o.blinkFast ? 1.1 : 4.3;
+  c.lineWidth = line * 0.7;
+  if ((t + i * 0.13 + (o.blinkFast ? 0 : 1.7)) % period < 0.16) { // blink: a closed, happy eye
+    c.beginPath(); c.arc(x, y - r * 0.2, r * 0.8, 0.15 * Math.PI, 0.85 * Math.PI); c.stroke();
+    return;
+  }
+  c.fillStyle = PAPER; c.beginPath(); c.arc(x, y, r, 0, Math.PI * 2); c.fill(); c.stroke();
+  let dx = 0, dy = 0;
+  if (o.look) { const lx = o.look.x - x, ly = o.look.y - y, d = Math.hypot(lx, ly) || 1; dx = (lx / d) * r * 0.32; dy = (ly / d) * r * 0.32; }
+  c.fillStyle = INK; c.beginPath(); c.arc(x + dx, y + dy, r * 0.52, 0, Math.PI * 2); c.fill();
+  c.fillStyle = PAPER; c.beginPath(); c.arc(x + dx - r * 0.17, y + dy - r * 0.2, r * 0.17, 0, Math.PI * 2); c.fill();
+}
+
+/** Keep my picture in step with the page: new page, new fills (start floods), the party. */
+function syncView(P, now) {
+  if (view.id !== P.id || view.p !== P.p) {
+    if (view.id !== null && view.p >= 0 && P.id > view.id) { view.leaving = { p: view.p, cols: view.disp.slice(), t0: now }; view.slideAt = now; }
+    view.id = P.id; view.p = P.p; view.flood = []; view.partyAt = 0;
+    for (const [r, q] of pending) if (q.page !== P.id) pending.delete(r);
+    for (const [r, q] of outbox) if (q.page !== P.id) outbox.delete(r);
+    hints.clear();
+    view.disp = effective(P, now);
+  }
+  const eff = effective(P, now);
+  for (let r = 0; r < eff.length; r++) if (eff[r] !== view.disp[r]) { startFlood(r, view.disp[r], eff[r], now); view.disp[r] = eff[r]; }
+  for (let r = 0; r < view.flood.length; r++) if (view.flood[r] && now - view.flood[r].t0 > CONFIG.floodMs) view.flood[r] = null;
+  if (P.pu && !view.partyAt) { view.partyAt = now; celebrate(P); }
+  else if (!P.pu) view.partyAt = 0;
+  if (view.leaving && now - view.leaving.t0 > CONFIG.slideMs) view.leaving = null;
+  if (view.slideAt && now - view.slideAt > CONFIG.slideMs) view.slideAt = 0;
+}
+
+function startFlood(r, from, to, now) {
+  const G = shapes(view.p);
+  let o = hints.get(r);
+  const mine = !!(o && o.mine);
+  if (!(o && o.page === view.id && now - o.at < 1500)) o = fingers.find((f) => regionAt(view.p, f.x, f.y) === r) || G.label[r]; // a buddy's finger, else the middle
+  hints.delete(r);
+  const b = G.bbox[r], rad = Math.max(...[[b[0], b[1]], [b[2], b[1]], [b[0], b[3]], [b[2], b[3]]].map(([x, y]) => Math.hypot(x - o.x, y - o.y)));
+  view.flood[r] = { from, t0: now, x: o.x, y: o.y, rad };
+  const s = toScreen(o.x, o.y);
+  burst(s.x, s.y, to, mine ? 12 : 7);
+  tone(4 + (r * 3) % 9, { vol: mine ? 0.5 : 0.22 });
+  tone(12 + (r % 4), { at: 0.06, vol: mine ? 0.12 : 0.05, type: "sine", dur: 0.25 });
+}
+
+function celebrate(P) {
+  for (let i = 0; i < 70 && parts.length < 400; i++) {
+    parts.push({ kind: "confetti", x: L.pic.x + Math.random() * L.pic.size, y: L.pic.y - 10 - Math.random() * L.pic.size * 0.35, vx: rnd(-30, 30), vy: rnd(40, 130),
+      rot: rnd(0, 6), vr: rnd(-4, 4), life: 0, max: rnd(2.4, 3.6), col: CRAYONS[i % 8].c, size: rnd(6, 11) });
+  }
+  tune();
+  say("Yay! " + PICTURES[P.p].word);
+}
+
+function burst(x, y, col, n) {
+  for (let i = 0; i < n && parts.length < 400; i++) {
+    const a = rnd(0, Math.PI * 2), sp = rnd(50, 150);
+    parts.push({ kind: "spark", x, y, vx: Math.cos(a) * sp, vy: Math.sin(a) * sp, life: 0, max: rnd(0.45, 0.8), col: cssOf(col), size: rnd(5, 9), rot: 0, vr: 0 });
+  }
+  if (parts.length < 400) parts.push({ kind: "ring", x, y, vx: 0, vy: 0, life: 0, max: 0.45, col: cssOf(col), size: 10, rot: 0, vr: 0 });
+}
+function hearts(x, y) {
+  for (let i = 0; i < 3 && parts.length < 400; i++) parts.push({ kind: "heart", x: x + rnd(-12, 12), y, vx: rnd(-15, 15), vy: rnd(-70, -40), life: 0, max: rnd(0.9, 1.3), col: "#ff6f9f", size: rnd(7, 10), rot: 0, vr: 0 });
+}
+
+function drawParticles(dt) {
+  for (let i = parts.length - 1; i >= 0; i--) {
+    const p = parts[i];
+    p.life += dt;
+    if (p.life >= p.max) { parts.splice(i, 1); continue; }
+    p.x += p.vx * dt; p.y += p.vy * dt;
+    if (p.kind === "confetti") { p.vy += 25 * dt; p.vx = p.vx * 0.99 + Math.sin(p.life * 3 + p.rot) * 25 * dt; p.rot += p.vr * dt; }
+    else if (p.kind === "spark") { p.vx *= 0.93; p.vy *= 0.93; }
+    ctx.globalAlpha = Math.max(0, Math.min(1, p.life * 8, (p.max - p.life) * 3));
+    ctx.fillStyle = p.col; ctx.strokeStyle = p.col;
+    if (p.kind === "ring") { ctx.lineWidth = 3; ctx.beginPath(); ctx.arc(p.x, p.y, p.size + (p.life / p.max) * 30, 0, Math.PI * 2); ctx.stroke(); }
+    else if (p.kind === "confetti") { ctx.save(); ctx.translate(p.x, p.y); ctx.rotate(p.rot); ctx.fillRect(-p.size / 2, -p.size / 4, p.size, p.size / 2); ctx.restore(); }
+    else if (p.kind === "heart") { heartPath(ctx, p.x, p.y, p.size); ctx.fill(); }
+    else { const s = p.size; ctx.beginPath(); ctx.moveTo(p.x, p.y - s); ctx.quadraticCurveTo(p.x, p.y, p.x + s, p.y); ctx.quadraticCurveTo(p.x, p.y, p.x, p.y + s); ctx.quadraticCurveTo(p.x, p.y, p.x - s, p.y); ctx.quadraticCurveTo(p.x, p.y, p.x, p.y - s); ctx.fill(); }
+  }
+  ctx.globalAlpha = 1;
+}
+function heartPath(c, x, y, s) { c.beginPath(); c.moveTo(x, y + s * 0.9); c.bezierCurveTo(x - s * 1.4, y - s * 0.1, x - s * 0.6, y - s * 1.2, x, y - s * 0.35); c.bezierCurveTo(x + s * 0.6, y - s * 1.2, x + s * 1.4, y - s * 0.1, x, y + s * 0.9); c.closePath(); }
+
+/** The main picture: slides in when new, comes alive (wobble, bounce, blinking eyes) at the party. */
+function drawMainPicture(P, now) {
+  const { x, y, size, s } = L.pic, slide = view.slideAt ? Math.min(1, (now - view.slideAt) / CONFIG.slideMs) : 1;
+  const off = (1 - easeOutBack(slide)) * (W - x + 30);
+  ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+  ctx.fillStyle = "#3b31501a"; rr(ctx, x + off + 3, y + 7, size, size, size * 0.06); ctx.fill(); // soft shadow
+  ctx.setTransform(DPR * s, 0, 0, DPR * s, DPR * (x + off), DPR * y);
+  const pt = view.partyAt ? (now - view.partyAt) / 1000 : 0, gt = (now - view.giggleAt) / 1000;
+  let env = view.partyAt ? Math.min(1, pt * 3, Math.max(0, (CONFIG.partyMs / 1000 - pt) * 2)) : 0;
+  env = Math.max(env, gt < 0.5 ? (0.5 - gt) * 0.8 : 0);
+  if (env > 0) { // alive: bounce, wobble, squash and stretch
+    const t = Math.max(pt, gt), bounce = Math.abs(Math.sin(t * 5.5)) * 55 * env, sq = 1 + Math.sin(t * 11) * 0.045 * env;
+    ctx.translate(500, 940 - bounce); ctx.rotate(Math.sin(t * 5.5) * 0.05 * env); ctx.scale(sq, 2 - sq); ctx.translate(-500, -940);
+  }
+  const glow = now < glowUntil ? 0.2 + 0.16 * Math.sin(now / 140) : 0;
+  const look = nearestFinger(500, 500);
+  drawPicture(ctx, P.p, view.disp, { floods: view.flood, now, glow, look, blinkFast: !!view.partyAt });
+  ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+}
+
+/** The finished picture flying into the gallery. */
+function drawLeaving(now) {
+  const lv = view.leaving;
+  if (!lv) return;
+  const k = easeInOut(Math.min(1, (now - lv.t0) / CONFIG.slideMs)), to = galSlot(0);
+  const size = L.pic.size + (L.gal.t - L.pic.size) * k, x = L.pic.x + (to.x - L.pic.x) * k, y = L.pic.y + (to.y - L.pic.y) * k - Math.sin(k * Math.PI) * 60;
+  ctx.setTransform(DPR * size / 1000, 0, 0, DPR * size / 1000, DPR * x, DPR * y);
+  drawPicture(ctx, lv.p, lv.cols, { now, line: CONFIG.lineW * (1 + 1.6 * k) });
+  ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+}
+
+const thumbs = new Map();
+function thumb(pi, str, t) {
+  const key = pi + "|" + str + "|" + t + "|" + DPR;
+  let c = thumbs.get(key);
+  if (c) return c;
+  c = document.createElement("canvas"); c.width = c.height = Math.round(t * DPR);
+  const g = c.getContext("2d");
+  g.setTransform((t * DPR) / 1000, 0, 0, (t * DPR) / 1000, 0, 0);
+  drawPicture(g, pi, decodeCols(str, PICTURES[pi].regions.length), { line: CONFIG.lineW * 2.6 });
+  thumbs.set(key, c);
+  if (thumbs.size > 40) thumbs.delete(thumbs.keys().next().value);
+  return c;
+}
+function drawGallery(P, now) {
+  const t = L.gal.t, list = P ? P.g.slice(0, L.gal.max) : [];
+  for (let i = 0; i < list.length; i++) {
+    if (i === 0 && view.leaving) continue; // still flying in
+    const s = galSlot(i), hop = now - (galPoke[i] || -1e9) < 500 ? Math.sin(((now - galPoke[i]) / 500) * Math.PI) * 10 : 0;
+    ctx.fillStyle = "#3b315018"; rr(ctx, s.x + 2, s.y + 4 - hop, t, t, 8); ctx.fill();
+    ctx.drawImage(thumb(list[i][0], list[i][1], t), s.x, s.y - hop, t, t);
+  }
+}
+
+/** The crayon tray: the selected crayon hops up (or out, in landscape) and stays raised. */
+function drawTray(dt) {
+  const T = L.tray;
+  ctx.fillStyle = "#3b315014"; rr(ctx, T.x + 2, T.y + 5, T.w, T.h, 18); ctx.fill();
+  ctx.fillStyle = "#fff6e6"; rr(ctx, T.x, T.y, T.w, T.h, 18); ctx.fill();
+  ctx.strokeStyle = "#efd5ad"; ctx.lineWidth = 2; ctx.stroke();
+  for (let i = 0; i < CRAYONS.length; i++) {
+    const L1 = crayonLift[i], want = i === me.k && !ATTRACT ? 1 : 0;
+    L1.v += ((want - L1.y) * 220 - L1.v * 15) * dt; L1.y += L1.v * dt; // a springy hop
+    drawCrayon(L.cells[i], i, L1.y);
+  }
+}
+function drawCrayon(cell, i, lift) {
+  const across = L.side ? cell.h : cell.w, along = L.side ? cell.w : cell.h, cr = CRAYONS[i];
+  ctx.save();
+  if (!L.side) ctx.translate(cell.x + cell.w / 2, cell.y + cell.h); else { ctx.translate(cell.x + cell.w, cell.y + cell.h / 2); ctx.rotate(-Math.PI / 2); }
+  const w = Math.min(across * 0.62, along * 0.42), len = along * (L.multi ? 0.72 : 0.86); // shorter in a 2-row tray, so a raised one clears the next row
+  ctx.translate(0, -lift * along * 0.24 - along * 0.05);
+  const bodyTop = -len * 0.76, fill = cr.c || rainbowAcross(-w / 2, w / 2);
+  ctx.lineJoin = "round"; ctx.lineWidth = Math.max(2, w * 0.07); ctx.strokeStyle = INK;
+  ctx.beginPath(); ctx.moveTo(-w / 2 + w * 0.1, bodyTop); ctx.lineTo(-w * 0.16, -len); ctx.quadraticCurveTo(0, -len - w * 0.08, w * 0.16, -len); ctx.lineTo(w / 2 - w * 0.1, bodyTop); ctx.closePath();
+  ctx.fillStyle = fill; ctx.fill(); ctx.stroke(); // the tip
+  rr(ctx, -w / 2, bodyTop, w, -bodyTop, w * 0.18); ctx.fillStyle = fill; ctx.fill(); ctx.stroke(); // the body
+  const bandY = bodyTop * 0.72, bandH = -bodyTop * 0.46;
+  ctx.fillStyle = cr.dark; ctx.fillRect(-w / 2 + ctx.lineWidth / 2, bandY, w - ctx.lineWidth, bandH); // the wrapper
+  ctx.beginPath(); ctx.moveTo(-w / 2, bandY); ctx.lineTo(w / 2, bandY); ctx.moveTo(-w / 2, bandY + bandH); ctx.lineTo(w / 2, bandY + bandH); ctx.stroke();
+  drawMark(cr.mark, 0, bandY + bandH / 2, Math.min(w, bandH) * 0.3);
+  ctx.restore();
+}
+function rainbowAcross(x0, x1) { const g = ctx.createLinearGradient(x0, 0, x1, 0); RAINBOW_STOPS.forEach((s, i) => g.addColorStop(i / 5, s)); return g; }
+/** The white mark on each crayon's wrapper (a second cue besides colour). */
+function drawMark(kind, x, y, s) {
+  ctx.fillStyle = "#ffffff"; ctx.strokeStyle = "#ffffff"; ctx.lineWidth = s * 0.35; ctx.lineCap = "round";
+  ctx.beginPath();
+  if (kind === "heart") { heartPath(ctx, x, y, s * 0.85); ctx.fill(); }
+  else if (kind === "circle") { ctx.arc(x, y, s * 0.75, 0, Math.PI * 2); ctx.fill(); }
+  else if (kind === "star") { const p = new Path2D(star(x, y, s, 0.48)); ctx.fill(p); }
+  else if (kind === "leaf") { ctx.ellipse(x, y, s * 0.45, s * 0.9, 0.6, 0, Math.PI * 2); ctx.fill(); }
+  else if (kind === "drop") { ctx.moveTo(x, y - s); ctx.quadraticCurveTo(x + s * 0.9, y + s * 0.2, x, y + s * 0.8); ctx.quadraticCurveTo(x - s * 0.9, y + s * 0.2, x, y - s); ctx.fill(); }
+  else if (kind === "moon") { ctx.arc(x, y, s * 0.8, 0.5, Math.PI * 2 - 0.5); ctx.arc(x + s * 0.45, y, s * 0.55, Math.PI * 2 - 0.9, 0.9, true); ctx.fill(); }
+  else if (kind === "flower") { for (let k = 0; k < 5; k++) { const a = (k * Math.PI * 2) / 5; ctx.moveTo(x + Math.cos(a) * s * 0.55 + s * 0.35, y + Math.sin(a) * s * 0.55); ctx.arc(x + Math.cos(a) * s * 0.55, y + Math.sin(a) * s * 0.55, s * 0.35, 0, Math.PI * 2); } ctx.fill(); }
+  else if (kind === "square") { rr(ctx, x - s * 0.7, y - s * 0.7, s * 1.4, s * 1.4, s * 0.2); ctx.fill(); }
+  else { for (let k = -1; k <= 1; k++) { ctx.moveTo(x - s, y + k * s * 0.65); ctx.lineTo(x + s, y + k * s * 0.65); } ctx.lineWidth = s * 0.3; ctx.strokeStyle = INK; ctx.stroke(); } // stripes, on the rainbow crayon
+}
+
+/** Every finger this frame, in page units. */
+function collectFingers(now) {
+  const out = [];
+  for (const b of buddyList(now)) out.push({ ...b, bot: true });
+  const live = livePlayers();
+  let parked = 0;
+  for (const id of live) {
+    if (id === net.sessionId) continue;
+    const p = S.entities.players[id];
+    if (!p) continue;
+    let c = parse(p.cur, null);
+    if (!c || typeof c.x !== "number") c = { x: 90 + 110 * parked++, y: 950, k: (Number(p.a) || 0) % 8 }; // hasn't touched yet: waits at the bottom edge
+    const q = trackPos(id, p.cur || "parked", clamp(c.x, -40, 1040), clamp(c.y, -40, 1040), now); // over their crayons: hover at the picture's edge
+    out.push({ id, x: q.x, y: q.y, a: Number(p.a) || 0, k: clamp(c.k | 0, 0, RAINBOW), d: !!c.d, j: false });
+  }
+  if (!ATTRACT && (me.mouse || now - me.lastAt < 2500)) out.push({ id: "me", x: me.px, y: me.py, a: me.a, k: me.k, d: pointers.size > 0, j: false, mine: true, fade: me.mouse ? 1 : clamp((2500 - (now - me.lastAt)) / 600, 0, 1) });
+  for (const id of tracks.keys()) if (!out.some((f) => f.id === id)) tracks.delete(id);
+  return out;
+}
+/** Buddies as everyone should see them: the host's own simulation, or the host's snapshots, gliding. */
+function buddyList(now) {
+  if (isHost()) return [...host.bots.values()].map((b) => ({ id: b.id, a: b.a, k: b.k, x: b.x, y: b.y, d: now < b.tapUntil, j: now < b.cheerUntil }));
+  const list = shared("buddies", []);
+  if (!Array.isArray(list)) return [];
+  return list.filter((b) => b && typeof b.x === "number").map((b) => { const q = trackPos(b.i, b.x + "," + b.y, b.x, b.y, now); return { id: String(b.i), a: +b.a || 0, k: clamp(+b.k || 0, 0, RAINBOW), x: q.x, y: q.y, d: !!b.d, j: !!b.j }; });
+}
+const tracks = new Map(); // id -> { raw, pts: [{ t, x, y }] }: other fingers, drawn interpMs behind so they glide
+function trackPos(id, raw, x, y, now) {
+  let tr = tracks.get(id);
+  if (!tr) { tr = { raw, pts: [{ t: now, x, y }] }; tracks.set(id, tr); }
+  if (tr.raw !== raw) {
+    const lastP = tr.pts[tr.pts.length - 1];
+    if (now - lastP.t > 200) tr.pts.push({ t: now - 100, x: lastP.x, y: lastP.y }); // it sat still: start gliding from here, now
+    tr.raw = raw; tr.pts.push({ t: now, x, y });
+    while (tr.pts.length > 8) tr.pts.shift();
+  }
+  const t = now - CONFIG.interpMs, p = tr.pts;
+  if (t <= p[0].t) return p[0];
+  for (let i = p.length - 1; i > 0; i--) if (p[i - 1].t <= t) {
+    const a = p[i - 1], b = p[i];
+    if (t >= b.t) return b;
+    const k = (t - a.t) / (b.t - a.t);
+    return { x: a.x + (b.x - a.x) * k, y: a.y + (b.y - a.y) * k };
+  }
+  return p[p.length - 1];
+}
+function nearestFinger(x, y, skip) {
+  let best = null, bd = 1e12;
+  for (const f of fingers) { if (f.id === skip) continue; const d = (f.x - x) ** 2 + (f.y - y) ** 2; if (d < bd) { bd = d; best = f; } }
+  return best;
+}
+
+const cheered = new Map(); // id -> was cheering (hearts pop when a buddy starts)
+function drawFingers(now) {
+  const R = clamp(Math.min(W, H) * 0.034, 13, 24), party = !!view.partyAt;
+  for (const f of fingers) {
+    const s = toScreen(f.x, f.y), x = clamp(s.x, 8, W - 8), y = clamp(s.y, 8, H - 8);
+    const dance = f.j || party, hop = dance ? Math.abs(Math.sin(now / 170 + (f.id.charCodeAt(1) || 0))) * R * 0.7 : 0;
+    ctx.globalAlpha = f.fade ?? 1;
+    // the crayon in its hand, tip at the finger
+    const d = { x: 0.55, y: -0.83 }, len = R * 1.7, w = R * 0.55;
+    ctx.save(); ctx.translate(x, y); ctx.rotate(Math.atan2(-d.x, d.y));
+    const fill = f.k === RAINBOW ? rainbowAcross(-w / 2, w / 2) : CRAYONS[f.k] ? CRAYONS[f.k].c : CRAYONS[0].c;
+    ctx.lineWidth = 2; ctx.strokeStyle = INK; ctx.lineJoin = "round";
+    ctx.beginPath(); ctx.moveTo(0, 0); ctx.lineTo(w / 2, len * 0.3); ctx.lineTo(w / 2, len); ctx.lineTo(-w / 2, len); ctx.lineTo(-w / 2, len * 0.3); ctx.closePath(); ctx.fillStyle = fill; ctx.fill(); ctx.stroke();
+    ctx.restore();
+    if (f.d) { ctx.strokeStyle = f.k === RAINBOW ? "#ff8ac4" : CRAYONS[f.k].c; ctx.lineWidth = 3; ctx.beginPath(); ctx.arc(x, y, R * 0.55 + Math.sin(now / 90) * 2, 0, Math.PI * 2); ctx.stroke(); }
+    const fx = x + d.x * len * 1.25, fy = y + d.y * len * 1.25 - hop, look = nearestFinger(f.x, f.y, f.id);
+    const lv = look ? { x: look.x - f.x, y: look.y - f.y } : { x: 0, y: 1 }, ll = Math.hypot(lv.x, lv.y) || 1;
+    drawAnimal(fx, fy, R, f.a, { x: lv.x / ll, y: lv.y / ll }, ((now / 1000 + (f.id.charCodeAt(1) || 0) * 0.37) % 3.7) < 0.14);
+    if (f.bot) { if (f.j && !cheered.get(f.id)) hearts(fx, fy - R); cheered.set(f.id, f.j); }
+    ctx.globalAlpha = 1;
+  }
+}
+
+/** An animal buddy's face: shapes only (no emoji), same on every device. look = unit vector. */
+function drawAnimal(x, y, r, ai, look, blink) {
+  const A = ANIMALS[ai] || ANIMALS[0], k = A.kind, c = ctx;
+  c.save(); c.translate(x, y); c.lineWidth = Math.max(2, r * 0.12); c.strokeStyle = INK; c.lineJoin = "round"; c.lineCap = "round";
+  const fill = (col) => { c.fillStyle = col; c.fill(); c.stroke(); };
+  for (const s of [-1, 1]) { // ears and bumps
+    c.beginPath();
+    if (k === "fox" || k === "cat") { c.moveTo(s * 0.9 * r, -0.2 * r); c.lineTo(s * 0.72 * r, (k === "fox" ? -1.3 : -1.08) * r); c.lineTo(s * 0.16 * r, -0.85 * r); c.closePath(); fill(A.col); }
+    else if (k === "bunny") { c.ellipse(s * 0.38 * r, -1.05 * r, 0.22 * r, 0.62 * r, s * 0.15, 0, Math.PI * 2); fill(A.col); }
+    else if (k === "bear" || k === "mouse") { c.arc(s * 0.7 * r, -0.68 * r, (k === "mouse" ? 0.46 : 0.32) * r, 0, Math.PI * 2); fill(A.col); }
+    else if (k === "pig") { c.moveTo(s * 0.78 * r, -0.4 * r); c.lineTo(s * 0.82 * r, -1.0 * r); c.lineTo(s * 0.3 * r, -0.86 * r); c.closePath(); fill(A.col); }
+    else if (k === "frog") { c.arc(s * 0.45 * r, -0.72 * r, 0.36 * r, 0, Math.PI * 2); fill(A.col); }
+  }
+  if (k === "chick") { c.beginPath(); c.moveTo(-0.05 * r, -0.98 * r); c.quadraticCurveTo(0, -1.45 * r, 0.3 * r, -1.25 * r); c.stroke(); }
+  c.beginPath(); c.arc(0, 0, r, 0, Math.PI * 2); fill(A.col); // face
+  if (k === "fox" || k === "bear") { c.beginPath(); c.ellipse(0, 0.42 * r, 0.44 * r, 0.32 * r, 0, 0, Math.PI * 2); c.fillStyle = k === "fox" ? "#fff2e6" : "#ecd0ae"; c.fill(); }
+  c.fillStyle = "#ff8fae55"; for (const s of [-1, 1]) { c.beginPath(); c.arc(s * 0.6 * r, 0.25 * r, 0.17 * r, 0, Math.PI * 2); c.fill(); } // cheeks
+  const ey = k === "frog" ? -0.72 * r : -0.12 * r, ex = k === "frog" ? 0.45 * r : 0.36 * r;
+  for (const s of [-1, 1]) {
+    c.beginPath();
+    if (blink) { c.arc(s * ex, ey - 0.05 * r, 0.13 * r, 0.1 * Math.PI, 0.9 * Math.PI); c.stroke(); continue; }
+    c.arc(s * ex + look.x * 0.06 * r, ey + look.y * 0.05 * r, 0.14 * r, 0, Math.PI * 2); c.fillStyle = INK; c.fill();
+    c.beginPath(); c.arc(s * ex + look.x * 0.06 * r - 0.05 * r, ey + look.y * 0.05 * r - 0.05 * r, 0.05 * r, 0, Math.PI * 2); c.fillStyle = "#fff"; c.fill();
+  }
+  if (k === "pig") { c.beginPath(); c.ellipse(0, 0.34 * r, 0.3 * r, 0.21 * r, 0, 0, Math.PI * 2); fill("#ff83b8"); c.fillStyle = INK; for (const s of [-1, 1]) { c.beginPath(); c.arc(s * 0.1 * r, 0.34 * r, 0.05 * r, 0, Math.PI * 2); c.fill(); } }
+  else if (k === "chick") { c.beginPath(); c.moveTo(-0.17 * r, 0.12 * r); c.lineTo(0.17 * r, 0.12 * r); c.lineTo(0, 0.38 * r); c.closePath(); fill("#ff9a3c"); }
+  else {
+    c.fillStyle = k === "bunny" || k === "mouse" ? "#ff7fa8" : INK; c.beginPath(); c.ellipse(0, 0.2 * r, 0.1 * r, 0.075 * r, 0, 0, Math.PI * 2); c.fill(); // nose
+    c.beginPath(); c.arc(0, 0.28 * r, 0.22 * r, 0.2 * Math.PI, 0.8 * Math.PI); c.stroke(); // smile
+  }
+  c.restore();
+}
+
+/** The hand that shows what to do: tap a crayon, then tap a blank part. No words. */
+function drawHint(now, P) {
+  if (ATTRACT || !P || view.partyAt || view.leaving || view.slideAt) return;
+  if (now - lastInputAt < CONFIG.hintAfterMs) { hintFrom = 0; return; }
+  const G = shapes(P.p);
+  let r = -1;
+  for (let i = 0; i < view.disp.length; i++) if (view.disp[i] < 0 && (r < 0 || G.rad[i] > G.rad[r])) r = i;
+  if (r < 0) return;
+  if (!hintFrom) hintFrom = now;
+  const t = ((now - hintFrom) % 3400) / 1000, cell = L.cells[(me.k + 1) % 8];
+  const c0 = { x: cell.x + cell.w / 2, y: cell.y + cell.h * (L.side ? 0.5 : 0.35) }, c1 = toScreen(G.label[r].x, G.label[r].y);
+  const start = { x: W * 0.8, y: H + 40 };
+  let p, press = 0, alpha = 1;
+  if (t < 0.6) p = lerpP(start, c0, easeInOut(t / 0.6));
+  else if (t < 0.95) { p = c0; press = Math.sin(((t - 0.6) / 0.35) * Math.PI); }
+  else if (t < 1.9) p = lerpP(c0, c1, easeInOut((t - 0.95) / 0.95));
+  else if (t < 2.25) { p = c1; press = Math.sin(((t - 1.9) / 0.35) * Math.PI); }
+  else { p = c1; alpha = Math.max(0, 1 - (t - 2.25) / 0.6); }
+  if (press > 0.5 && !drawHint.ring) { drawHint.ring = true; parts.push({ kind: "ring", x: p.x, y: p.y, vx: 0, vy: 0, life: 0, max: 0.5, col: "#ffffff", size: 8, rot: 0, vr: 0 }); }
+  if (press < 0.2) drawHint.ring = false;
+  drawHand(p.x, p.y, press, alpha);
+}
+const lerpP = (a, b, k) => ({ x: a.x + (b.x - a.x) * k, y: a.y + (b.y - a.y) * k });
+function drawHand(x, y, press, alpha) {
+  const s = clamp(Math.min(W, H) * 0.12, 48, 90) * (1 - press * 0.1);
+  ctx.save(); ctx.globalAlpha = alpha; ctx.translate(x, y); ctx.rotate(-0.45); ctx.scale(s, s);
+  ctx.lineWidth = 0.045; ctx.strokeStyle = INK; ctx.fillStyle = "#fffaf2"; ctx.lineJoin = "round";
+  rr(ctx, -0.11, -0.02, 0.22, 0.62, 0.11); ctx.fill(); ctx.stroke(); // pointing finger, tip at (0, 0)
+  rr(ctx, -0.16, 0.38, 0.6, 0.55, 0.2); ctx.fill(); ctx.stroke(); // palm with curled fingers
+  rr(ctx, -0.3, 0.5, 0.26, 0.17, 0.08); ctx.fill(); ctx.stroke(); // thumb
+  ctx.beginPath(); ctx.moveTo(0.12, 0.5); ctx.lineTo(0.12, 0.64); ctx.moveTo(0.26, 0.5); ctx.lineTo(0.26, 0.64); ctx.stroke();
+  ctx.restore();
+}
+
+function draw(dt, now) {
+  ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+  const bg = ctx.createLinearGradient(0, 0, 0, H);
+  bg.addColorStop(0, "#dcefff"); bg.addColorStop(1, "#fff0d4");
+  ctx.fillStyle = bg; ctx.fillRect(0, 0, W, H);
+  const P = pageNow();
+  fingers = collectFingers(now);
+  if (P) syncView(P, now);
+  drawGallery(P, now);
+  if (P) drawMainPicture(P, now);
+  drawLeaving(now);
+  drawTray(dt);
+  drawFingers(now);
+  drawParticles(dt);
+  drawHint(now, P);
+}
+
+// ── SOUND ───────────────────────────────────────────────────────────────────────────
+let AC = null, master = null, muted = false;
+try { muted = localStorage.getItem("mpa-mute") === "1"; } catch {}
+/** Start (or wake) the sound on the first touch; browsers only allow it then. */
+function ensureAudio() {
+  if (ATTRACT) return;
+  try {
+    if (!AC) { AC = new (window.AudioContext || window.webkitAudioContext)(); master = AC.createGain(); master.gain.value = muted ? 0 : CONFIG.volume; master.connect(AC.destination); }
+    if (AC.state === "suspended") AC.resume();
+  } catch { AC = null; }
+}
+const SCALE = [0, 2, 4, 7, 9]; // C major pentatonic: anything played together sounds nice
+const noteHz = (i) => 261.63 * Math.pow(2, Math.floor(i / 5) + SCALE[((i % 5) + 5) % 5] / 12);
+function tone(i, { at = 0, dur = 0.4, vol = 0.5, type = "triangle" } = {}) {
+  if (!AC || muted || AC.state !== "running") return;
+  const t = AC.currentTime + at, o = AC.createOscillator(), g = AC.createGain();
+  o.type = type; o.frequency.value = noteHz(i);
+  g.gain.setValueAtTime(0.0001, t); g.gain.linearRampToValueAtTime(vol, t + 0.02); g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+  o.connect(g); g.connect(master); o.start(t); o.stop(t + dur + 0.05);
+}
+function tune() { [5, 7, 9, 7, 10, 12, 11, 14].forEach((n, i) => tone(n, { at: i * 0.15, dur: 0.35, vol: 0.4 })); tone(0, { dur: 1.4, vol: 0.25, type: "sine" }); }
+/** Say a short word, if the browser can; never throws, never lags behind (cancels what is queued). */
+function say(word) {
+  if (!CONFIG.speak || muted || ATTRACT) return;
+  try {
+    const s = window.speechSynthesis;
+    if (!s || typeof SpeechSynthesisUtterance === "undefined") return;
+    s.cancel();
+    const u = new SpeechSynthesisUtterance(word); u.rate = 0.9; u.pitch = 1.25; u.volume = 0.8;
+    s.speak(u);
+  } catch {}
+}
+const muteBtn = document.getElementById("mute");
+function showMute() { muteBtn.textContent = muted ? "🔇" : "🔊"; }
+muteBtn.addEventListener("click", () => {
+  muted = !muted; showMute();
+  try { localStorage.setItem("mpa-mute", muted ? "1" : "0"); } catch {}
+  ensureAudio();
+  if (master) master.gain.value = muted ? 0 : CONFIG.volume;
+  if (muted) try { window.speechSynthesis && speechSynthesis.cancel(); } catch {}
+});
+showMute();
+
+// ── INPUT ───────────────────────────────────────────────────────────────────────────
+// Every finger works on its own (tracked by pointerId). A touch acts on pointerdown; dragging
+// colours each new part the finger slides into. Only pointer events: a tap never acts twice.
+const pointers = new Map(); // pointerId -> { region, crayon } (what this finger last touched)
+function pickCrayon(i) {
+  const L1 = crayonLift[i];
+  if (i === me.k) { L1.v += 4; tone(3 + i, { vol: 0.3, dur: 0.25 }); return; }
+  me.k = i; me.curDirty = true; L1.v += 3;
+  tone(3 + i, { vol: 0.45, dur: 0.3 });
+  say(CRAYONS[i].name);
+}
+function noteFinger(sx, sy) { const p = toPage(sx, sy); me.px = p.x; me.py = p.y; me.lastAt = performance.now(); me.curDirty = true; }
+
+function press(ptr, sx, sy, isDown) {
+  const now = performance.now();
+  noteFinger(sx, sy);
+  lastInputAt = now;
+  if (!net || ATTRACT) return;
+  const ci = crayonAt(sx, sy);
+  if (ci >= 0) { if (ci !== ptr.crayon) { ptr.crayon = ci; ptr.region = -1; pickCrayon(ci); } return; }
+  ptr.crayon = -1;
+  const P = pageNow();
+  const gi = P ? galleryAt(sx, sy, Math.min(P.g.length, L.gal.max)) : -1;
+  if (gi >= 0) { if (isDown) { galPoke[gi] = now; tone(8 + gi, { vol: 0.3 }); } return; }
+  const pt = toPage(sx, sy), ready = P && !view.slideAt && !view.leaving;
+  let r = ready ? regionAt(P.p, pt.x, pt.y) : -1;
+  if (r >= 0 && isDown && view.disp[r] === me.k && !view.partyAt) { const b = blankNear(P.p, view.disp, pt.x, pt.y, CONFIG.assist); if (b >= 0) r = b; }
+  if (r >= 0) {
+    if (r === ptr.region) return; // still on the same part
+    ptr.region = r; misses = 0;
+    if (view.partyAt) { if (isDown) { view.giggleAt = now; burst(sx, sy, Math.floor(Math.random() * 8), 8); tone(10 + (r % 5), { vol: 0.35 }); } }
+    else if (view.disp[r] !== me.k) doFill(r, pt.x, pt.y);
+    else if (isDown) { burst(sx, sy, me.k, 5); tone(2, { vol: 0.3, dur: 0.25, type: "sine" }); } // already that colour: a soft boop
+    return;
+  }
+  ptr.region = -1;
+  if (isDown) { // a touch on nothing still answers; two in a row and the blank parts glow
+    burst(sx, sy, BLANK, 5);
+    tone(15, { vol: 0.1, dur: 0.12, type: "sine" });
+    if (ready && ++misses >= 2) { glowUntil = now + 2500; misses = 0; }
+  }
+}
+cv.addEventListener("pointerdown", (e) => {
+  e.preventDefault();
+  ensureAudio();
+  if (e.pointerType === "mouse") me.mouse = true; else me.mouse = false;
+  const ptr = { region: -1, crayon: -1 };
+  pointers.set(e.pointerId, ptr);
+  press(ptr, e.clientX, e.clientY, true);
+});
+cv.addEventListener("pointermove", (e) => {
+  if (e.pointerType === "mouse") { me.mouse = true; noteFinger(e.clientX, e.clientY); }
+  const ptr = pointers.get(e.pointerId);
+  if (ptr) press(ptr, e.clientX, e.clientY, false);
+});
+const release = (e) => { if (pointers.delete(e.pointerId)) me.curDirty = true; };
+for (const ev of ["pointerup", "pointercancel", "lostpointercapture"]) addEventListener(ev, release);
+addEventListener("blur", () => { pointers.clear(); me.curDirty = true; });
+cv.addEventListener("contextmenu", (e) => e.preventDefault());
+document.addEventListener("touchmove", (e) => e.preventDefault(), { passive: false });
+addEventListener("keydown", (e) => { const m = /^Digit([1-9])$/.exec(e.code); if (m && !ATTRACT) { ensureAudio(); lastInputAt = performance.now(); pickCrayon(+m[1] - 1); } }); // optional: 1–9 pick a crayon
+
+// ── MAIN LOOP ───────────────────────────────────────────────────────────────────────
+const $ = (id) => document.getElementById(id);
+let last = performance.now(), lastHb = 0, lastHud = 0, dropped = false;
+function hud() {
+  if (ATTRACT) { $("net").textContent = ""; return; }
+  const n = livePlayers().length;
+  $("net").textContent = net.offline ? "Offline: playing with bots" : dropped ? "Reconnecting…" : `Online · ${n} player${n === 1 ? "" : "s"}${isHost() ? " · you run the buddies" : ""}`;
+}
+
+function frame() {
+  requestAnimationFrame(frame);
+  const now = performance.now(); // not the rAF stamp: the first frame after a freeze can be stamped from before it ended
+  if (frameAt && now - frameAt > 1000) { wokeAt = now; host.was = false; } // woke from a stall: drop my host copy, adopt state again (see isHost)
+  frameAt = now;
+  const dt = Math.max(0, Math.min(0.05, (now - last) / 1000)); last = now;
+  if (now - lastHb > 1000) { lastHb = now; net.me.set("hb", Date.now()); fixAnimal(); }
+  if (isHost()) hostTick(dt, now); else host.was = false;
+  myTick(now);
+  draw(dt, now);
+  if (now - lastHud > 250) { lastHud = now; hud(); }
+}
+
+(async function start() {
+  if (ATTRACT) { Object.assign(CONFIG, ATTRACT_CONFIG); muteBtn.hidden = true; }
+  fit();
+  net = await connect();
+  net.onState((st) => { S = st; });
+  net.on("fill", (m, from) => { // an intent for the host, and for everyone the spot where that flood starts
+    if (!m) return;
+    hints.set(+m.r, { x: +m.x, y: +m.y, at: performance.now(), page: +m.page });
+    if (isHost()) applyFill(from, m);
+  });
+  net.onDisconnect(() => { dropped = true; $("net").textContent = "Reconnecting…"; });
+  net.onReconnect(() => { dropped = false; });
+  if (!net.offline) wokeAt = performance.now(); // let the room's state land before I might run it
+  const taken = new Set([...Object.entries(S.entities.players || {}).filter(([id]) => id !== net.sessionId).map(([, p]) => Number(p.a)),
+    ...parse(S.shared.buddies, []).map((b) => b && +b.a)]);
+  me.a = ANIMALS.findIndex((_, i) => !taken.has(i));
+  if (me.a < 0) me.a = Math.floor(Math.random() * ANIMALS.length);
+  me.k = me.a % 8; // a crayon is always raised: your animal's colour to start
+  net.me.set({ a: me.a, hb: Date.now() });
+  requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>

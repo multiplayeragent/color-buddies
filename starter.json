@@ -1,0 +1,20 @@
+{
+  "name": "Color Buddies",
+  "genre": "kids",
+  "dim": "2D",
+  "mode": "Co-op",
+  "players": "1–6",
+  "hook": "Tap a crayon, tap the picture, watch it fill with colour",
+  "how": "A shared colouring book for ages 2 to 5: pick a crayon, tap any part of the picture and colour floods out from the finger. Fill it all and the picture comes alive, then a new one slides in. No reading needed and nothing to get wrong.",
+  "controls": "Tap or drag with one finger (several fingers work too); the mouse works too",
+  "uses": [
+    ["Bots", "Animal buddies colour slowly and leave the last parts to your child."],
+    ["Live sync", "You see each other's fingers as animals, and every colour, at once."],
+    ["Host-run rounds", "One player's browser keeps the page; if it leaves, the next takes over."]
+  ],
+  "ideas": [
+    "Add a picture of a train with five carriages",
+    "Add purple glitter as a crayon, my child's favourite",
+    "Make the buddies dinosaurs instead of farm animals"
+  ]
+}
